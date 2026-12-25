@@ -20,7 +20,14 @@ Nicotine+ plugin that exposes a local REST API.
 - `GET /uploads/users`
 - `GET /downloads/users`
 - `POST /downloads/enqueue`
+- `POST /downloads/folder` (supports `recurse: true` after `POST /users/browse`)
+- `POST /downloads/retry`
+- `POST /downloads/clear`
 - `POST /search/download`
+- `POST /folders/contents` / `GET /folders/contents`
+- `POST /users/browse` / `GET /users/browse`
+- `GET /wishlist` / `POST /wishlist` / `DELETE /wishlist` (`POST /wishlist/remove`)
+- `GET /conversations`
 
 ## Complete API Documentation
 

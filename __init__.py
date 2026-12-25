@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 from pynicotine.events import events
 from pynicotine.pluginsystem import BasePlugin
+from pynicotine.slskmessages import FolderContentsRequest
 from pynicotine.slskmessages import UserStatus
 from pynicotine.transfers import TransferStatus
 
@@ -84,12 +85,41 @@ class Plugin(BasePlugin):
         self._search_cache_results = {}
         self._last_api_search_token = None
         self._file_search_response_connected = False
+        self._folder_contents_lock = threading.Lock()
+        self._folder_contents = {}
+        self._folder_contents_token = 0
+        self._folder_contents_connected = False
+        self._browse_requests = {}
+        self._conversations_lock = threading.Lock()
+        self._conversations = defaultdict(list)
+
+    def incoming_private_chat_notification(self, user, line):
+        self._record_chat_message(user, "incoming", line)
+
+    def outgoing_private_chat_notification(self, user, line):
+        self._record_chat_message(user, "outgoing", line)
+
+    def _record_chat_message(self, user, direction, text):
+        if not user:
+            return
+        with self._conversations_lock:
+            history = self._conversations[user]
+            history.append({
+                "direction": direction,
+                "message": text,
+                "timestamp": time.time(),
+            })
+            if len(history) > 200:
+                del history[:-200]
 
     def init(self):
         self._main_thread = threading.current_thread()
         if not self._file_search_response_connected:
             events.connect("file-search-response", self._on_file_search_response)
             self._file_search_response_connected = True
+        if not self._folder_contents_connected:
+            events.connect("folder-contents-response", self._on_folder_contents_response)
+            self._folder_contents_connected = True
         self._start_api_server()
 
     def disable(self):
@@ -101,6 +131,14 @@ class Plugin(BasePlugin):
         self._disconnect_events()
 
     def _disconnect_events(self):
+        if self._folder_contents_connected:
+            try:
+                events.disconnect("folder-contents-response", self._on_folder_contents_response)
+            except ValueError:
+                pass
+
+            self._folder_contents_connected = False
+
         if not self._file_search_response_connected:
             return
 
@@ -190,6 +228,21 @@ class Plugin(BasePlugin):
                     plugin.log("REST POST error: %s", (error,))
                     self._send_json(500, {"error": "internal server error"})
 
+            def do_DELETE(self):
+                try:
+                    self._require_auth()
+                    response = self._dispatch_delete()
+                    self._send_json(200, response)
+                except PermissionError:
+                    self._send_json(401, {"error": "unauthorized"})
+                except ValueError as error:
+                    self._send_json(400, {"error": str(error)})
+                except TimeoutError as error:
+                    self._send_json(504, {"error": str(error)})
+                except Exception as error:  # pylint: disable=broad-except
+                    plugin.log("REST DELETE error: %s", (error,))
+                    self._send_json(500, {"error": "internal server error"})
+
             def _dispatch_get(self):
                 parsed = urlparse(self.path)
                 route = parsed.path
@@ -212,6 +265,30 @@ class Plugin(BasePlugin):
                     limit = self._int_param(query, "limit", 100)
                     offset = self._int_param(query, "offset", 0)
                     return plugin._get_search_results(token, limit=limit, offset=offset)
+
+                if route == "/users/browse":
+                    return plugin._get_user_browse(
+                        self._first(query, "username"),
+                        path=self._first(query, "path", ""),
+                        search=self._first(query, "query"),
+                        ext=self._first(query, "ext"),
+                        files=self._bool_param(query, "files", True),
+                        include_private=self._bool_param(query, "include_private", False),
+                        limit=self._int_param(query, "limit", 200),
+                        offset=self._int_param(query, "offset", 0),
+                    )
+
+                if route == "/folders/contents":
+                    username = self._first(query, "username")
+                    folder_path = self._first(query, "folder_path")
+                    return plugin._get_folder_contents(username, folder_path)
+
+                if route == "/wishlist":
+                    return plugin._call_main_thread(plugin._get_wishlist)
+
+                if route == "/conversations":
+                    username = self._first(query, "username")
+                    return plugin._get_conversations(username=username)
 
                 if route in {"/uploads", "/downloads"}:
                     direction = route.lstrip("/")
@@ -263,10 +340,69 @@ class Plugin(BasePlugin):
                         payload,
                     )
 
+                if route == "/users/browse":
+                    return plugin._call_main_thread(
+                        plugin._request_user_browse,
+                        payload,
+                    )
+
+                if route == "/folders/contents":
+                    return plugin._call_main_thread(
+                        plugin._request_folder_contents,
+                        payload,
+                    )
+
+                if route == "/downloads/clear":
+                    return plugin._call_main_thread(
+                        plugin._clear_downloads_api,
+                        payload,
+                    )
+
+                if route == "/downloads/retry":
+                    return plugin._call_main_thread(
+                        plugin._retry_downloads_api,
+                        payload,
+                    )
+
+                if route == "/wishlist":
+                    return plugin._call_main_thread(
+                        plugin._add_wishlist_api,
+                        payload,
+                    )
+
+                if route == "/wishlist/remove":
+                    return plugin._call_main_thread(
+                        plugin._remove_wishlist_api,
+                        payload,
+                    )
+
+                if route == "/downloads/folder":
+                    return plugin._call_main_thread(
+                        plugin._enqueue_folder_api,
+                        payload,
+                    )
+
                 if route == "/search/download":
                     return plugin._call_main_thread(
                         plugin._enqueue_download_from_search_result,
                         payload,
+                    )
+
+                raise ValueError(f"Unknown endpoint: {route}")
+
+            def _dispatch_delete(self):
+                parsed = urlparse(self.path)
+                route = parsed.path
+                query = parse_qs(parsed.query, keep_blank_values=False)
+
+                if route == "/wishlist":
+                    term = self._first(query, "query")
+                    if not term:
+                        payload = self._read_json_body()
+                        term = payload.get("query")
+                    return plugin._call_main_thread(
+                        plugin._remove_wishlist_api,
+                        {"query": term},
                     )
 
                 raise ValueError(f"Unknown endpoint: {route}")
@@ -287,10 +423,6 @@ class Plugin(BasePlugin):
             def _send_common_headers(self, content_type):
                 if content_type:
                     self.send_header("Content-Type", content_type)
-
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Token")
 
             def _send_json(self, status_code, payload):
                 encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -453,6 +585,10 @@ class Plugin(BasePlugin):
 
         _code, file_path, size, *_unused = row
         ext = row[3] if len(row) > 3 else ""
+        if not ext and isinstance(file_path, str):
+            basename = file_path.rsplit("\\", 1)[-1]
+            if "." in basename:
+                ext = basename.rsplit(".", 1)[-1].lower()
         file_attributes = row[4] if len(row) > 4 else {}
 
         if not isinstance(file_attributes, dict):
@@ -629,6 +765,359 @@ class Plugin(BasePlugin):
             file_attributes=file_attributes,
             bypass_filter=bypass_filter,
         )
+
+    def _enqueue_folder_api(self, payload):
+        username = payload.get("username")
+        folder_path = payload.get("folder_path")
+        download_folder_path = payload.get("download_folder_path")
+        recurse = bool(payload.get("recurse", False))
+
+        if not username or not folder_path:
+            raise ValueError("username and folder_path are required")
+
+        folder_path = folder_path.strip().strip("\\")
+
+        if recurse:
+            browsed_user = self.core.userbrowse.users.get(username)
+            if browsed_user is None or browsed_user.num_files is None:
+                raise ValueError("User shares not browsed yet; POST /users/browse first")
+
+            matching = list(
+                self.core.userbrowse.iter_matching_folders(
+                    folder_path, browsed_user=browsed_user, recurse=True
+                )
+            )
+            files_count = sum(len(files) for _fp, files in matching)
+            if files_count == 0:
+                raise ValueError("Folder not found or empty in user's browsed shares")
+
+            self.core.userbrowse.download_folder(
+                username,
+                folder_path,
+                download_folder_path=download_folder_path,
+                recurse=True,
+                check_num_files=False,
+            )
+            return {
+                "ok": True,
+                "username": username,
+                "folder_path": folder_path,
+                "download_folder_path": download_folder_path,
+                "recurse": True,
+                "folders_count": len(matching),
+                "files_count": files_count,
+                "queued": True,
+            }
+
+        # Folder contents are requested from the peer; files are queued asynchronously
+        # once the peer answers (see Downloads._folder_contents_response).
+        self.core.downloads.enqueue_folder(username, folder_path, download_folder_path)
+
+        return {
+            "ok": True,
+            "username": username,
+            "folder_path": folder_path,
+            "download_folder_path": download_folder_path,
+            "recurse": False,
+            "requested": True,
+        }
+
+    def _request_user_browse(self, payload):
+        username = payload.get("username")
+        refresh = bool(payload.get("refresh", False))
+
+        if not username:
+            raise ValueError("username is required")
+
+        browsed_user = self.core.userbrowse.users.get(username)
+        already_done = browsed_user is not None and browsed_user.num_files is not None
+
+        if not already_done or refresh:
+            self._browse_requests[username] = time.time()
+            # Same request the GUI sends for "Browse Files"; no tab switch
+            self.core.userbrowse.browse_user(username, new_request=refresh, switch_page=False)
+
+        status = "done" if already_done and not refresh else "pending"
+        return {"ok": True, "username": username, "status": status}
+
+    def _get_user_browse(self, username, path="", search=None, ext=None, files=True,
+                         include_private=False, limit=200, offset=0):
+        if not username:
+            raise ValueError("username is required")
+
+        browsed_user = self.core.userbrowse.users.get(username)
+
+        if browsed_user is None or browsed_user.num_files is None:
+            requested_at = self._browse_requests.get(username)
+
+            if requested_at is None:
+                raise ValueError("No browse request for this user, POST /users/browse first")
+
+            age = time.time() - requested_at
+            return {
+                "username": username,
+                "status": "timeout" if age > 180 else "pending",
+                "age_s": round(age, 1),
+            }
+
+        folders = dict(browsed_user.public_folders)
+
+        if include_private:
+            folders.update(browsed_user.private_folders)
+
+        limit = max(1, min(int(limit), 2000))
+        offset = max(0, int(offset))
+        path = (path or "").strip().strip("\\")
+        exts = {e.strip().lower().lstrip(".") for e in (ext or "").split(",") if e.strip()}
+
+        def file_row(info):
+            _code, name, size, _ext, attrs, *_unused = info
+            return {"name": name, "size": size, "file_attributes": self._normalize_file_attributes(attrs)}
+
+        def ext_ok(info):
+            return not exts or info[1].rsplit(".", 1)[-1].lower() in exts
+
+        result = {
+            "username": username,
+            "status": "done",
+            "num_folders": browsed_user.num_folders,
+            "num_files": browsed_user.num_files,
+            "shared_size": browsed_user.shared_size,
+            "path": path,
+        }
+
+        if search:
+            terms = [t for t in search.lower().split() if t]
+            prefix = path.lower()
+            matches = {}
+            total = 0
+
+            for folder, infos in folders.items():
+                folder_lower = folder.lower()
+
+                if prefix and folder_lower != prefix and not folder_lower.startswith(prefix + "\\"):
+                    continue
+
+                for info in infos:
+                    if not ext_ok(info):
+                        continue
+
+                    haystack = folder_lower + "\\" + info[1].lower()
+
+                    if all(term in haystack for term in terms):
+                        total += 1
+
+                        if offset <= total - 1 < offset + limit:
+                            matches.setdefault(folder, []).append(file_row(info))
+
+            result["query"] = search
+            result["files_total"] = total
+            result["offset"] = offset
+            result["limit"] = limit
+            result["matches"] = [{"folder": folder, "files": rows} for folder, rows in sorted(matches.items())]
+            return result
+
+        # Directory view: immediate subfolders (with recursive totals) and files directly in `path`
+        prefix = path.lower()
+        children = {}
+        direct_files = []
+
+        for folder, infos in folders.items():
+            folder_lower = folder.lower()
+
+            if prefix:
+                if folder_lower == prefix:
+                    direct_files = infos
+                    continue
+
+                if not folder_lower.startswith(prefix + "\\"):
+                    continue
+
+                rest = folder[len(prefix) + 1:]
+            else:
+                rest = folder
+
+            name = rest.split("\\", 1)[0]
+            entry = children.setdefault(name, {"name": name, "files": 0, "size": 0, "subfolders": 0})
+            entry["files"] += len(infos)
+            entry["size"] += sum(info[2] for info in infos)
+
+            if "\\" in rest:
+                entry["subfolders"] += 1
+
+        if not children and not direct_files and path and prefix not in {f.lower() for f in folders}:
+            raise ValueError("Path not found in the user's shares")
+
+        for entry in children.values():
+            entry["path"] = (path + "\\" if path else "") + entry["name"]
+
+        result["folders"] = sorted(children.values(), key=lambda e: e["name"].lower())
+
+        if files:
+            selected = [info for info in direct_files if ext_ok(info)]
+            result["files_total"] = len(selected)
+            result["files"] = [file_row(info) for info in selected[offset:offset + limit]]
+
+        return result
+
+    def _request_folder_contents(self, payload):
+        username = payload.get("username")
+        folder_path = payload.get("folder_path")
+        legacy = bool(payload.get("legacy", False))
+
+        if not username or not folder_path:
+            raise ValueError("username and folder_path are required")
+
+        # Lists the files of a remote folder without queuing any download
+        self._folder_contents_token += 1
+        token = self._folder_contents_token
+
+        with self._folder_contents_lock:
+            self._folder_contents[(username, folder_path)] = {
+                "status": "pending",
+                "requested_at": time.time(),
+                "folders": {},
+            }
+
+        self.core.send_message_to_peer(
+            username, FolderContentsRequest(folder_path, token, legacy_client=legacy)
+        )
+
+        return {"ok": True, "username": username, "folder_path": folder_path, "status": "pending"}
+
+    def _on_folder_contents_response(self, msg):
+        username = getattr(msg, "username", None)
+        key = (username, getattr(msg, "dir", None))
+
+        with self._folder_contents_lock:
+            entry = self._folder_contents.get(key)
+
+            if entry is None or entry["status"] != "pending":
+                return
+
+            folders = {}
+
+            for folder, files in (getattr(msg, "list", None) or {}).items():
+                folders[folder] = [
+                    {
+                        "name": name,
+                        "size": size,
+                        "file_attributes": self._normalize_file_attributes(attrs),
+                    }
+                    for _code, name, size, _ext, attrs, *_unused in files
+                ]
+
+            entry["folders"] = folders
+            entry["status"] = "done"
+            entry["received_at"] = time.time()
+
+    def _get_folder_contents(self, username, folder_path):
+        if not username or not folder_path:
+            raise ValueError("username and folder_path are required")
+
+        with self._folder_contents_lock:
+            entry = self._folder_contents.get((username, folder_path))
+
+            if entry is None:
+                raise ValueError("No folder contents request for this user and folder")
+
+            entry = dict(entry)
+
+        if entry["status"] == "pending" and time.time() - entry["requested_at"] > 90:
+            entry["status"] = "timeout"
+
+        folders = entry.pop("folders")
+        files = [f for folder_files in folders.values() for f in folder_files]
+
+        return {
+            "username": username,
+            "folder_path": folder_path,
+            "status": entry["status"],
+            "age_s": round(time.time() - entry["requested_at"], 1),
+            "file_count": len(files),
+            "total_size": sum(f["size"] for f in files),
+            "folders": folders,
+        }
+
+    def _clear_downloads_api(self, payload):
+        statuses = payload.get("statuses")
+        abort = bool(payload.get("abort", True))
+        downloads = list(self.core.downloads.transfers.values())
+
+        if statuses:
+            downloads = [download for download in downloads if download.status in statuses]
+
+        if abort:
+            self.core.downloads.abort_downloads(downloads)
+
+        self.core.downloads.clear_downloads(downloads=downloads)
+
+        return {"ok": True, "cleared": len(downloads), "aborted": abort}
+
+    def _retry_downloads_api(self, payload):
+        username = payload.get("username")
+        virtual_path = payload.get("virtual_path", payload.get("file_path"))
+        statuses = payload.get("statuses")
+        excluded = {TransferStatus.FINISHED, TransferStatus.TRANSFERRING, TransferStatus.QUEUED}
+        downloads = []
+
+        for download in list(self.core.downloads.transfers.values()):
+            if username and download.username != username:
+                continue
+            if virtual_path and download.virtual_path != virtual_path:
+                continue
+            if statuses:
+                if download.status not in statuses:
+                    continue
+            elif download.status in excluded:
+                continue
+            downloads.append(download)
+
+        if downloads:
+            self.core.downloads.retry_downloads(downloads)
+
+        return {"ok": True, "retried": len(downloads)}
+
+    def _get_wishlist(self):
+        items = list(self.config.sections["server"]["autosearch"])
+        return {"count": len(items), "items": items}
+
+    def _add_wishlist_api(self, payload):
+        query = str(payload.get("query") or "").strip()
+        if not query:
+            raise ValueError("query is required")
+        self.core.search.add_wish(query)
+        return {"ok": True, "query": query, "items": list(self.config.sections["server"]["autosearch"])}
+
+    def _remove_wishlist_api(self, payload):
+        query = str(payload.get("query") or "").strip()
+        if not query:
+            raise ValueError("query is required")
+        existed = query in self.config.sections["server"]["autosearch"]
+        self.core.search.remove_wish(query)
+        return {
+            "ok": True,
+            "query": query,
+            "removed": existed,
+            "items": list(self.config.sections["server"]["autosearch"]),
+        }
+
+    def _get_conversations(self, username=None):
+        with self._conversations_lock:
+            if username:
+                msgs = list(self._conversations.get(username, []))
+                return {"username": username, "count": len(msgs), "messages": msgs}
+
+            summary = [
+                {
+                    "username": user,
+                    "count": len(msgs),
+                    "last_message": msgs[-1] if msgs else None,
+                }
+                for user, msgs in self._conversations.items()
+            ]
+            summary.sort(key=lambda item: (item["last_message"]["timestamp"] if item["last_message"] else 0), reverse=True)
+            return {"count": len(summary), "conversations": summary}
 
     def _enqueue_download_from_search_result(self, payload):
         token = payload.get("token", self._last_api_search_token)
