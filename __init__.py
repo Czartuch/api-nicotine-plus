@@ -376,6 +376,12 @@ class Plugin(BasePlugin):
                         payload,
                     )
 
+                if route == "/config/listen_port":
+                    return plugin._call_main_thread(
+                        plugin._set_listen_port_api,
+                        payload,
+                    )
+
                 if route == "/downloads/folder":
                     return plugin._call_main_thread(
                         plugin._enqueue_folder_api,
@@ -1100,6 +1106,38 @@ class Plugin(BasePlugin):
             "query": query,
             "removed": existed,
             "items": list(self.config.sections["server"]["autosearch"]),
+        }
+
+    def _set_listen_port_api(self, payload):
+        raw_port = payload.get("port")
+        try:
+            port = int(raw_port)
+        except (TypeError, ValueError) as error:
+            raise ValueError("port must be an integer between 1024 and 65535") from error
+
+        if not 1024 <= port <= 65535:
+            raise ValueError("port must be between 1024 and 65535")
+
+        reconnect = bool(payload.get("reconnect", True))
+        old_range = self.config.sections["server"].get("portrange")
+        new_range = (port, port)
+        changed = old_range != new_range
+
+        self.config.sections["server"]["portrange"] = new_range
+        self.config.sections["server"]["upnp"] = False
+        self.config.write_configuration()
+
+        reconnected = False
+        if reconnect and (changed or bool(payload.get("force_reconnect", False))):
+            self.core.reconnect()
+            reconnected = True
+
+        self.log("Listen port updated to %s (reconnected=%s)", (port, reconnected))
+        return {
+            "ok": True,
+            "port": port,
+            "changed": changed,
+            "reconnected": reconnected,
         }
 
     def _get_conversations(self, username=None):

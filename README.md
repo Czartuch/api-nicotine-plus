@@ -28,6 +28,7 @@ Nicotine+ plugin that exposes a local REST API.
 - `POST /users/browse` / `GET /users/browse`
 - `GET /wishlist` / `POST /wishlist` / `DELETE /wishlist` (`POST /wishlist/remove`)
 - `GET /conversations`
+- `POST /config/listen_port` (dynamically updates `portrange` and reconnects, e.g. for VPN NAT-PMP port sync)
 
 ## Complete API Documentation
 
